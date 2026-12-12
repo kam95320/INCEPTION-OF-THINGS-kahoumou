@@ -15,27 +15,43 @@
     - name: Fail if private interface was not found
       ansible.builtin.fail:
         msg: "No interface found with IP {{ server_ip }}"
-      when: private_iface.stdout | length == 0
+      when: private_iface.stdout | trim | length == 0
 
     - name: Install K3s server
       ansible.builtin.shell: |
+        set -o pipefail
         curl -sfL https://get.k3s.io | \
         INSTALL_K3S_EXEC="server \
         --node-ip={{ server_ip }} \
         --advertise-address={{ server_ip }} \
         --tls-san={{ server_ip }} \
-        --flannel-iface={{ private_iface.stdout }}" \
+        --flannel-iface={{ private_iface.stdout | trim }}" \
         sh -
       args:
+        executable: /bin/bash
         creates: /usr/local/bin/k3s
 
-    - name: Wait for K3s server
+    - name: Wait for K3s service
       ansible.builtin.command:
         cmd: systemctl is-active k3s
       register: k3s_status
+      until: k3s_status.stdout == "active"
       retries: 30
       delay: 2
-      until: k3s_status.stdout == "active"
+      changed_when: false
+
+    - name: Wait for Kubernetes node
+      ansible.builtin.command:
+        cmd: >
+          k3s kubectl wait
+          --for=condition=Ready
+          node
+          --all
+          --timeout=10s
+      register: kubernetes_node_ready
+      until: kubernetes_node_ready.rc == 0
+      retries: 30
+      delay: 2
       changed_when: false
 
     - name: Create kubeconfig directory
@@ -80,24 +96,49 @@
         'created' in kubectl_apply.stdout or
         'configured' in kubectl_apply.stdout
 
-    - name: Wait for app1
+    - name: Wait for application deployments
       ansible.builtin.command:
-        cmd: k3s kubectl rollout status deployment/app1 --timeout=180s
+        cmd: >
+          k3s kubectl rollout status
+          deployment/{{ item }}
+          --timeout=180s
+      loop:
+        - app1
+        - app2
+        - app3
+      loop_control:
+        label: "{{ item }}"
       changed_when: false
 
-    - name: Wait for app2
-      ansible.builtin.command:
-        cmd: k3s kubectl rollout status deployment/app2 --timeout=180s
-      changed_when: false
-
-    - name: Wait for app3
-      ansible.builtin.command:
-        cmd: k3s kubectl rollout status deployment/app3 --timeout=180s
-      changed_when: false
+    - name: Wait for all application routes
+      ansible.builtin.uri:
+        url: "http://{{ server_ip }}"
+        headers:
+          Host: "{{ item.host }}"
+        return_content: true
+        status_code: 200
+      register: ingress_check
+      until:
+        - (ingress_check.status | default(0)) == 200
+        - item.expected in (ingress_check.content | default(''))
+      retries: 150
+      delay: 2
+      loop:
+        - host: "app1.com"
+          expected: "app1"
+        - host: "app2.com"
+          expected: "app2"
+        - host: "unknown.local"
+          expected: "app3"
+      loop_control:
+        label: "{{ item.host }} -> {{ item.expected }}"
 
     - name: Display Kubernetes resources
       ansible.builtin.command:
-        cmd: k3s kubectl get pods,svc,ingress -o wide
+        cmd: >
+          k3s kubectl get
+          deployments,pods,services,ingress
+          -o wide
       register: kubernetes_state
       changed_when: false
 
